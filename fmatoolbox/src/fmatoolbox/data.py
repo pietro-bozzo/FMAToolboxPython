@@ -1,8 +1,9 @@
 """Functions to load data for a recording session"""
-from xml.parsers import expat
 
 import numpy as np
 import pathlib
+import json
+import copy
 import scipy.io
 import ast
 import datetime
@@ -14,6 +15,248 @@ import xml.etree.ElementTree
 import loky
 from typing import Any, Callable
 from os import PathLike
+
+
+def parse_xml(session:str|PathLike[str]):
+    """parse a session's .xml file
+
+    Args:
+        session:   path to session's .xml file
+    """
+
+    session = pathlib.Path(session).with_suffix(".xml")
+    tree = xml.etree.ElementTree.parse(session)
+    root = tree.getroot()
+
+    # electrode group channels
+    channels = []
+    ad = root.find(".//anatomicalDescription")
+    if ad is None:
+        warnings.warn(f"anatomicalDescription not found in {session}")
+    else:
+        ch = ad.find("channelGroups")
+        if ch is None:
+            warnings.warn(f"anatomicalDescription/channelGroups not found in {session}")
+        else:
+            channels = [[int(c.text) for c in g.findall("channel")] for i, g in enumerate(ch.findall("group"))]
+
+    # spike groups
+    spike_groups = []
+    sd = root.find(".//spikeDetection")
+    if sd is None:
+        warnings.warn(f"spikeDetection not found in {session}")
+    else:
+        ch = sd.find("channelGroups")
+        if ch is None:
+            warnings.warn(f"spikeDetection/channelGroups not found in {session}")
+        else:
+            spike_groups = list(range(1, len(ch.findall("group"))+1))
+
+    # parse decription for anatomical information
+    anatomy = {"units": {}, "groups": {}}
+    description = root.find(".//description").text
+    MARKER = "@anatomy"
+    start = description.find(MARKER + "{")
+    if start != -1:
+        obj, _ = json.JSONDecoder().raw_decode(description, start + len(MARKER))
+        if not isinstance(obj, dict):
+            warnings.warn(f"unable to parse @anatomy (not a JSON object) in {session}")
+        else:
+            values = list(obj.values())
+            if all(isinstance(v, list) for v in values): # flat (also true for {})
+                anatomy["units"] = obj; anatomy["groups"] = copy.deepcopy(obj)
+            elif all(isinstance(v, dict) and all(isinstance(x, list) for x in v.values()) for v in values): # nested
+                anatomy.update(obj)
+            else: warnings.warn(f"unable to parse @anatomy (bad format) in {session}")
+
+    return channels, spike_groups, anatomy
+
+
+def load_spikesNEW(session:str|PathLike[str], output:str=None, anat_file:str=None, return_elec:bool=None, return_loc:bool=None, reload:bool=None):
+    """load spikes for a session
+    attemps to load spikes from the following formats (in this order): 1. KlustaKwik (.clu and .res), 2. CellExplorer (.cell_metrics.cellinfo.mat)
+
+    Args:
+        session:        path to session's .xml file, spike files must be in session folder
+        output:         output type, either:
+                        - 'dict', dictionary of spike times per unit, default
+                        - 'compact', (:,2) array of [timestamps, unit ids]
+                        - 'full', (:,2) array of [timestamps, electrode groups, clusters]
+                        - 'groups', dict of {group: dict}, elements have keys 'spikes', 'units', 'mua'
+                        - 'regions', dict of {region id: dict}, elements have keys 'spikes', 'e_group', 'mua'
+        anat_file:      str = None, DESCRIBE
+        return_elec:    if True, directly load CellExplorer files and return `electrodes`
+        return_loc:     if True, directly load CellExplorer files and return `cluster_loc`
+        reload:         if True, load original files, ignoring Regions/<basename>_spikes.npz backup (for `output` 'regions')
+
+    output:
+        spikes:         see `output`
+        electrodes:     (n) float, optional, electrode id per unit
+        cluster_loc:    (n) float, optional, index of max spike-amplitude cluster per unit
+    """
+
+    extra = return_elec or return_loc
+    froot = pathlib.Path(session).with_suffix('')
+
+    # in 'groups' mode, try loading
+    spike_file = froot.parent / "Regions" / (froot.stem + "_spikes.npz")
+    if output == "groups" and not reload and spike_file.exists():
+        spike_npz = np.load(spike_file)
+        spikes = {int(g[3:]): {"spikes": spike_npz[g]} for g in spike_npz.files if g.startswith("sp_")}
+        for g in spikes:
+            if f"un_{g}" in spike_npz.files: spikes[g]["units"] = spike_npz[f"un_{g}"]
+            if f"mua_{g}" in spike_npz.files: spikes[g]["mua"] = spike_npz[f"mua_{g}"]
+        if return_elec or return_loc:
+            raise ValueError("'return_elec' and 'return_loc' are not implemented for 'reload' = False")
+
+    else:
+        load_ce = extra # load cell explorer files?
+        if not load_ce: # try kk, fallback to cell explorer
+            try:
+                spikes = load_clu(session, output=output, anat_file=anat_file)
+                if output == "groups":
+                    if not spike_file.parent.exists():
+                        pathlib.Path.mkdir(spike_file.parent)
+                    np.savez(spike_file, **{f'sp_{g}': s['spikes'] for g, s in spikes.items()},
+                             **{f'un_{g}': s['units'] for g, s in spikes.items()},
+                             **{f'mua_{g}': s['mua'] for g, s in spikes.items()})
+            except:
+                load_ce = True
+        if load_ce:
+            spikes = load_cellmetrics(session, output=output, anat_file=anat_file, return_extra=extra)
+            if extra: spikes, electrode_id, cluster_loc = spikes
+            out = (spikes, electrode_id, cluster_loc) # prepare tuple to return requested outputs
+            return out[:2+return_loc:2-return_elec]
+
+    return spikes
+
+
+def load_cluNEW(session:str|PathLike[str], rate:float=None, output:str=None, anat_file:str=None):
+    """load spikes for a session from .clu and .res files
+
+    Args:
+        session:      path to session's .xml file, spike files must be in session folder
+        rate:         DESCRIBE
+        output:       output type, either:
+                      - 'dict', dictionary of spike times per unit + dictionary of mua times per group
+                      - 'compact', (:,2) array of [spike time, unit id] + (:,2) array of [mua time, group]
+                      - 'full', (:,2) array of [spike time, group, cluster] + (:,2) array of [mua time, group]
+                      - 'groups', dict of {group: dict}, elements have keys 'spikes', 'units', 'mua'
+                      - 'regions', dict of {region id: dict}, elements have keys 'spikes', 'e_group', 'mua'
+        anat_file:    str = None, DESCRIBE
+
+    Returns:
+        spikes:       see `output`
+        mua:          only for `output` = 'dict'
+    """
+
+    if output is None: output = 'dict'
+    if output not in ('dict','compact','full','groups','regions'):
+        raise ValueError("'output' must be 'dict', 'compact', 'full', 'groups', or 'regions'")
+
+    froot = pathlib.Path(session).with_suffix('')
+    # load sampling rate from .xml
+    if rate is None:
+        tree = xml.etree.ElementTree.parse(froot.with_suffix(".xml"))
+        root = tree.getroot()
+        rate = float(root.find(".//samplingRate").text)
+
+    # load .res and .clu files
+    res_files = {int(p.name[len(froot.name)+5:]): p for p in froot.parent.iterdir()
+                 if p.is_file() and p.name.startswith(froot.name + '.res.') and p.name[len(froot.name)+5:].isdigit()}
+    clu_files = {int(p.name[len(froot.name)+5:]): p for p in froot.parent.iterdir()
+                 if p.is_file() and p.name.startswith(froot.name + '.clu.') and p.name[len(froot.name)+5:].isdigit()}
+    res = {r: np.loadtxt(res_files[r], comments='%', delimiter=',') for r in res_files}
+    clu = {c: np.loadtxt(clu_files[c], comments='%', delimiter=',') for c in clu_files}
+
+    # create valid spike groups (i.e., electrodes where .res and .clu files have compatible length)
+    groups = np.sort(list(res.keys()))
+    clu_spikes = {}
+    clu_mua = {}
+    for group in groups:
+        if group in res and group in clu and len(res[group]) == len(clu[group])-1:
+            times = res[group] / rate; cid = clu[group][1:]
+            ok = (cid != 0) & (cid != 1) # remove artifacts and MUA
+            clu_spikes[int(group)] = np.column_stack((times[ok], np.full(ok.sum(),group), cid[ok])) # rows: t, group, cluster
+            ok = cid == 1 # just MUA
+            clu_mua[int(group)] = np.column_stack((times[ok], np.full(ok.sum(),group))) # rows: t, group
+    if not clu_spikes:
+        raise FileNotFoundError('no valid .res or .clu file found')
+
+    if output == 'dict':
+        # loop through groups, find all units, add to dict
+        spikes = {}
+        id = 0
+        for group in clu_spikes:
+            units, idx = np.unique(clu_spikes[group][:,1:], axis=0, return_inverse=True)
+            for u in range(len(units)):
+                spikes[id] = clu_spikes[group][idx==u,0]
+                id += 1
+        mua = {m: clu_mua[m][:,0] for m in clu_mua}
+
+    elif output == 'compact':
+        # concatenate all values in spikes, use unique for ids
+        spikes = np.concatenate(tuple(clu_spikes.values()), axis=0)
+        units, idx = np.unique(spikes[:,1:], axis=0, return_inverse=True)
+        spikes = np.stack((spikes[:,0],idx), axis=1)
+        spikes = spikes[spikes[:,0].argsort()]
+        mua = np.concatenate(tuple(clu_mua.values()), axis=0)
+        mua = mua[mua[:,0].argsort()]
+
+    elif output == 'full':
+        spikes = np.concatenate(tuple(clu_spikes.values()),axis=0)
+        spikes = spikes[spikes[:,0].argsort()]
+        mua = np.concatenate(tuple(clu_mua.values()), axis=0)
+        mua = mua[mua[:,0].argsort()]
+
+    elif output == 'groups':
+        spikes = {g: {} for g in clu_spikes}
+        unit_count = 0
+        for g in spikes:
+            s = clu_spikes[g] # EXTRA USELESS WORK WITH 2 COLUMN s
+            u, idx = np.unique(s[:,1:], axis=0, return_inverse=True) # label units
+            spikes[g]['spikes'] = np.column_stack((s[:,0], idx+unit_count))
+            spikes[g]['units'] = np.arange(unit_count, unit_count+len(u))
+            unit_count = unit_count + len(u)
+            if g in clu_mua:
+                spikes[g]['mua'] = clu_mua[g]
+        return spikes
+
+    else:
+        if anat_file is None:
+            raise ValueError("'anat_file' must be provided when 'output' = 'regions'")
+        anat = loadAnatomyFile(anat_file)
+        anat = anat[anat['rat'] == int(froot.stem[3:6])] # keep rat of interest, deduced from file name
+        reg_ids = np.unique(anat['region']).tolist()
+        spikes = {id: {} for id in reg_ids}
+        unit_count = 0
+        for id in reg_ids:
+            spikes[id]['e_group'] = {g: [] for g in np.unique(anat[anat['region'] == id]['electrode'])}
+            # spikes
+            sp = []
+            for electrode in spikes[id]['e_group']:
+                if electrode in clu_spikes:
+                    # label units
+                    s = clu_spikes[electrode]
+                    u, idx = np.unique(s[:,1:], axis=0, return_inverse=True)
+                    sp.append(np.stack((s[:,0],idx+unit_count),axis=1))
+                    spikes[id]['e_group'][electrode] = np.arange(unit_count,unit_count+len(u))
+                    unit_count = unit_count + len(u)
+            if len(sp):
+                sp = np.concatenate(sp)
+                spikes[id]['spikes'] = sp[sp[:,0].argsort()] # sort by time
+            else:
+                spikes[id]['spikes'] = np.array(sp, ndmin=2)
+            # mua
+            mua = [clu_mua[electrode] for electrode in spikes[id]['e_group'] if electrode in clu_mua]
+            if len(mua):
+                mua = np.concatenate(mua)
+                spikes[id]['mua'] = mua[mua[:,0].argsort()] # sort by time
+            else:
+                spikes[id]['mua'] = np.array(mua, ndmin=2)
+        return spikes
+
+    return spikes, mua
 
 
 def load_spikes(session:str|PathLike[str], output:str=None, anat_file:str=None, return_elec:bool=None, return_loc:bool=None, reload:bool=None):
