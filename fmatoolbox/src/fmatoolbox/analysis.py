@@ -4,7 +4,7 @@ import fmatoolbox.intervals
 import numpy as np
 import scipy as sp
 import statsmodels.stats.multitest
-from numba import njit
+from numba import njit, prange
 from typing import Literal, Callable
 
 
@@ -551,6 +551,121 @@ def PDF(x, mode:Literal['normal','log','polar']=None, method:Literal['kde','disc
             density = np.concatenate((density, density))
 
     return grid, density
+
+
+def mua(data, fs:float, fband=None, filter_order:int=None, peak:str=None, threshold:float=None,
+    pause:float=None, n_threshold:int=None, dtype=None):
+    """multi-unit activity detection, following Driessen et al. 2026 ADD DOI
+
+    Args:
+        data:            array of shape (time, channels), raw voltage traces
+        fs:              sampling rate in Hz
+        fband:           band to filter raw data in, default (300,9000) Hz
+        filter_order:    order for zero-phase Butterworth filter, default 5
+        peak:            peak direction, either "neg", "pos", or "both", default "neg"
+        threshold:       MAD threshold multiplier, default 5
+        pause:           refractort period between spikes in ms, default 0.5 ms
+        n_threshold:     number of randomly picked samples used to compute MAD, default 2'000'000
+        dtype:           controls precision, default np.float32
+
+    Returns:
+        spike_times:     list of ndarray, one array per channel, spike times in s
+        spike_samples:   list of ndarray MAKE, spike sample indices MAKE OPTIONAL
+        thresholds:      ndarray of shape (channels,), absolute detection thresholds (in data units) MAKE OPTIONAL
+    """
+
+    data = np.asarray(data)
+    if data.ndim != 2:
+        raise ValueError("'data' must have shape (time, channels)")
+    if fband is None: fband = (300.0,9000.0)
+    if filter_order is None: filter_order = 5
+    if peak is None: peak = "neg"
+    elif peak not in ("neg","pos","both"):
+        raise ValueError("'peak' must be 'neg', 'pos', or 'both'")
+    if threshold is None: threshold = 5
+    if pause is None: pause = 0.5 # ms
+    if n_threshold is None: n_threshold = 2_000_000
+    if dtype is None: dtype = np.float32
+
+    # bandpass (zero-phase Butterworth, second-order sections for stability)
+    sos = sp.signal.butter(filter_order, fband, btype="bandpass", fs=fs, output="sos")
+    x = sp.signal.sosfiltfilt(sos, data, axis=0).astype(dtype)
+
+    # global common median reference (subtract median across channels at each time)
+    _median_reference(x)
+
+    # noise level per channel via MAD (scaled to be sigma-equivalent)
+    xn = x
+    if n_threshold is not None and x.shape[0] > n_threshold:
+        idx = np.random.default_rng().choice(x.shape[0], n_threshold, replace=False)
+        xn = x[np.sort(idx)]
+    med = np.median(xn, axis=0)
+    noise = np.median(np.abs(xn - med), axis=0) / 0.6745
+    thresholds = threshold * noise
+
+    # peak detection per channel
+    k = max(1, int(round(pause * 1e-3 * fs))) # n samples in refractory period
+    x = np.ascontiguousarray(x.T) # channel-major copy so each channel is contiguous
+    sign = {"neg": -1, "pos": 1, "both": 0}[peak]
+    spike_samples = []
+    for ch in range(x.shape[0]):
+        spike_samples.append(_peaks(x[ch], float(thresholds[ch]), k, sign))
+    spike_times = [idx / fs for idx in spike_samples]
+
+    return spike_times
+
+
+@njit(parallel=True, cache=True)
+def _median_reference(x, block=4096):
+    """equivalent of `x -= np.median(x, axis=1, keepdims=True)`"""
+    T, C = x.shape
+    n_blocks = (T + block - 1) // block
+    for b in prange(n_blocks):
+        buf = np.empty(C, x.dtype)
+        for t in range(b * block, min(T, (b + 1) * block)):
+            for c in range(C):
+                buf[c] = x[t, c]
+            buf.sort()
+            if C % 2:
+                m = buf[C // 2]
+            else:
+                m = 0.5 * (buf[C // 2 - 1] + buf[C // 2])
+            for c in range(C):
+                x[t, c] -= m
+
+
+@njit(nogil=True, cache=True)
+def _peaks(x, threshold, k, sign):
+    """x[i] is a peak if it exceeds threshold and is the max within +/-k samples, tie -> first sample
+    sign: applied as `_flip(x[i], sign)`, out: peak idx"""
+    T = x.shape[0]
+    out = np.empty(T // (k + 1) + 1, np.int64)  # peaks are > k apart
+    n = 0
+    for i in range(T):
+        v = _flip(x[i], sign)
+        if v <= threshold:
+            continue
+        ok = True
+        for j in range(max(0, i - k), i): # > than the left side
+            if _flip(x[j], sign) >= v:
+                ok = False
+                break
+        if ok:
+            for j in range(i + 1, min(T, i + k + 1)):  # >= than the right side
+                if _flip(x[j], sign) > v:
+                    ok = False
+                    break
+        if ok:
+            out[n] = i
+            n += 1
+    return out[:n]
+
+
+@njit(inline="always")
+def _flip(v, sign):
+    if sign < 0: return -v
+    if sign > 0: return v
+    return abs(v)
 
 
 def cellAssembliesICA(spikes, window:float=None, when=None, drop_mix:bool=False):
