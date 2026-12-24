@@ -14,15 +14,6 @@ from collections.abc import Iterable
 from typing import Literal
 
 
-def _regionDataPath():
-    # get path to fmatoolbox/regions/ dir in user path
-
-    data_dir = pathlib.Path(platformdirs.user_data_dir('fmatoolbox',False)) / 'regions'
-    data_dir.mkdir(parents=True, exist_ok=True)
-
-    return data_dir
-
-
 class Session:
     """loads session data and metadata, allows to compute quantities such as firing rates"""
 
@@ -110,7 +101,7 @@ class Session:
                 self.events[name] = e
 
         # 5. parse xml
-        self.channels, self.groups, self.anat = fmatoolbox.data.parse_xml(session) # groups are NeuroSuite's spikeGroups
+        self._channels, self._groups, self.anat = fmatoolbox.data.parse_xml(session) # groups are NeuroSuite's spikeGroups
         found_regs = list(set(self.anat["groups"].keys()) & set(self.anat["units"].keys()))
         if regions is not None:
             regions = to_list(regions)
@@ -120,13 +111,13 @@ class Session:
         self.regions = found_regs
 
         # 6. spikes
-        self._spikes = fmatoolbox.data.load_spikes(session, output="groups", reload=reload) if spikes else {}
-        for g in self.groups:
+        self._spikes = fmatoolbox.data.load_spikesNEW(session, output="groups", reload=reload) if spikes else {}
+        for g in self._groups:
             self._spikes.setdefault(g, {"spikes": np.empty((0,2)), "units": np.empty(0), "mua": np.empty((0,2))})
         # keep requested regions
         if regions is not None:
             valid_groups = [g for lst in self.anat["units"].values() for g in lst]
-            self.groups = [g for g in self.groups if g in valid_groups]
+            self._groups = [g for g in self._groups if g in valid_groups]
             self._spikes = {g: v for g, v in self._spikes.items() if g in valid_groups}
         # restrict spikes to session epochs
         if not self.all_epochs:
@@ -140,16 +131,61 @@ class Session:
 
     ## validation functions ##
 
-    def _checkIDs(self,regs=None,e_groups=None,states=None,exclusive=True,fuse=False):
-        # validate that regions, electrode groups, and states exist in Regions object
+    def _has(self, groups=None, regs=None, exclusive:bool=None):
+        """validate that spikes groups and regions exist in Session object
+
+        Args:
+            groups:     spike groups (1-based) to validate
+            regs:       brain regions to validate
+            exclusive:  if True, make default `groups` (or `regs`) [None] when the other is provided,
+                        otherwise they are all groups and all regions, respectively
+
+        Returns:
+            groups:   unique `groups`, preserving order, see `exclusive` for default
+            regs:     unique `regs`, preserving order, see `exclusive` for default
+        """
+
+        groups = np.array(groups, ndmin=1).ravel()
+        if isinstance(regs, str): regs = [regs]
+        regs = np.asarray(regs).ravel()
+
+        # default: all groups
+        if np.all(groups == None):
+            if exclusive and np.any(regs != None):
+                groups = np.array([None])
+            else:
+                groups = self._groups.copy()
+        # unique groups, preserving order
+        else:
+            if not np.isin(groups, self._groups).all():
+                raise ValueError('unrecognized group')
+            _, idx = np.unique(groups, return_index=True)
+            groups = groups[np.sort(idx)]
+
+        # default: all regions
+        if np.all(regs == None):
+            if exclusive and np.any(groups != None):
+                regs = np.array([None])
+            else:
+                regs = self.regions.copy()
+        # unique regions, preserving order
+        else:
+            if not np.isin(regs, self.regions).all():
+                raise ValueError('unrecognized region')
+            _, idx = np.unique(regs, return_index=True)
+            regs = regs[np.sort(idx)]
+
+        return groups, regs
+
+
+    def _checkIDs(self,regs=None,e_groups=None,exclusive=True):
+        # validate that regions and electrode groups exist in Session object
         #
         # arguments:
         #     regs         (:) string = None, brain regions, see 'exclusive' for default value
         #     e_groups     (:) int = None, electrode groups, see 'exclusive' for default value
-        #     states       (:) string = None, behavioral states, see 'fuse' for default value
         #     exclusive    bool = True, make default 'regs' (or 'e_groups') [None] when 'e_groups' (or 'regs') is provided,
         #                  otherwise they are all regions and all electrode groups, respectively
-        #     fuse         bool = False, if True, default states is "all", else it is all other states
         #
         # output:
         #     regs        (:) string, unique regs (preserving order)
@@ -158,7 +194,7 @@ class Session:
 
         regs = np.asarray(regs)
         e_groups = np.asarray(e_groups)
-        states = np.asarray(states)
+
 
         # default: all regions
         if np.all(regs == None):
@@ -189,24 +225,7 @@ class Session:
             _, idx = np.unique(e_groups,return_index=True)
             e_groups = e_groups[np.sort(idx)]
 
-        # default:
-        if np.all(states == None):
-            # 'all' if fuse
-            if fuse or len(self.states.keys()) == 2:
-                states = np.array(['all'])
-            # all states otherwise
-            else:
-                states = np.array(list(self.states))
-                states = states[states != 'all']
-        # return unique states
-        else:
-            states = np.array(states).flatten()
-            if not np.isin(states,list(self.states.keys())).all():
-                raise ValueError('unrecognized state')
-            _, idx = np.unique(states,return_index=True)
-            states = states[np.sort(idx)]
-
-        return regs, e_groups, states
+        return regs, e_groups
 
 
     def _matchEvents(self,events,patterns):
@@ -342,37 +361,46 @@ class Session:
         return self.events[event][attribute]
 
 
-    def electrodes(self,regs=None):
-        """
-        get pooled list of electrode groups for regions
+    def groups(self, regs=None, type:str=None):
+        """get pooled groups for given regions, either electrode groups or spike groups
+        MAKE POSSIBLE WHEN ANAT NOT LOADED and regs=None
         
-        arguments:
-            regs          (:) string = None, electrode of these regions are returned as an array, default is all regions
+        Args:
+            regs:      regions to fetch groups for, default all regions
+            type:      either "groups" (default) or "spike_groups"
         
-        output:
-            electrodes    (:) int, sorted by value
+        Returns:
+            groups:    1d array of groups, 1-based
         """
 
-        regs, _, _ = self._checkIDs(regs=regs)
-
-        return np.concatenate([list(self.region[r]['e_group'].keys()) for r in regs])
+        _, regs = self._has(regs=regs)
+        if type is None: type = "groups"
+        if type not in ("groups","spike_groups"):
+            raise ValueError(f"type must be either 'groups' or 'spike_groups', not {type}")
+        if type == "spike_groups": type = "units"
+        return np.concatenate([self.anat[type][r] for r in regs])
     
 
-    def channels(self,regs=None):
-        """
-        get pooled list of recording channels for regions
+    def channels(self, groups=None, regs=None):
+        """get pooled recording channels for electrode groups and/or regions
         
-        arguments:
-            regs        (:) string = None, channels of these regions are returned as an array, default is all regions
+        Args:
+            groups:    electrode groups (starting at 1) to fetch channels for, default is all groups
+            regs:      regions to fetch channels for, default is none if `groups` is given, otherwise all regions
         
-        output:
-            channels    (:) int
+        Returns:
+            channels:  pooled array of channels, 0-based, order is preserved
         """
 
-        regs, _, _ = self._checkIDs(regs=regs)
-        values = [list(self.region[r]['channels'].values()) for r in regs]
+        groups, regs = self._has(groups=groups, regs=regs, exclusive=True)
+        channels = []
+        if np.all(groups != None):
+            channels = [self._channels[g-1] for g in groups]
+        if np.all(regs != None):
+            for r in regs:
+                channels.extend([self._channels[g-1] for g in self.anat["groups"][r]])
         
-        return np.array([x for outer in values for inner in outer for x in inner])
+        return np.concatenate(channels) if len (channels) else np.array([])
 
 
     def units(self, regs=None, e_groups=None, return_reg:bool=None):

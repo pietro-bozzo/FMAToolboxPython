@@ -50,7 +50,7 @@ def parse_xml(session:str|PathLike[str]):
         if ch is None:
             warnings.warn(f"spikeDetection/channelGroups not found in {session}")
         else:
-            spike_groups = list(range(1, len(ch.findall("group"))+1))
+            spike_groups = np.arange(1, len(ch.findall("group"))+1)
 
     # parse decription for anatomical information
     anatomy = {"units": {}, "groups": {}}
@@ -113,8 +113,8 @@ def load_spikesNEW(session:str|PathLike[str], output:str=None, anat_file:str=Non
         load_ce = extra # load cell explorer files?
         if not load_ce: # try kk, fallback to cell explorer
             try:
-                spikes = load_clu(session, output=output, anat_file=anat_file)
-                if output == "groups":
+                spikes = load_cluNEW(session, output=output, anat_file=anat_file)
+                if output == "groups" and False: # NOT DONE FOR NOW
                     if not spike_file.parent.exists():
                         pathlib.Path.mkdir(spike_file.parent)
                     np.savez(spike_file, **{f'sp_{g}': s['spikes'] for g, s in spikes.items()},
